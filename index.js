@@ -3,8 +3,28 @@
  * Token / cost / budget / CPU statistics over the DSH session projection cache.
  */
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
+import { zstdDecompressSync } from 'node:zlib'
+
+/** zstd frame magic（`0xFD2FB528` 小端）。 */
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * 把首尾相接的多帧 zstd 缓冲切成单帧。
+ *
+ * 会话日志是追加写的，每批写入各自封一帧，于是整个文件是几百个 frame 连在一起。
+ * `zstdDecompressSync` 和流式解压都只处理第一帧，剩下的会报 `ZSTD_error_prefix_unknown`。
+ */
+function* splitZstdFrames(buffer) {
+  let start = buffer.indexOf(ZSTD_MAGIC, 0)
+  if (start === -1) return
+  while (start !== -1) {
+    const next = buffer.indexOf(ZSTD_MAGIC, start + ZSTD_MAGIC.length)
+    yield buffer.subarray(start, next === -1 ? buffer.length : next)
+    start = next
+  }
+}
 
 /** Nanoseconds -> milliseconds; an empty histogram reports NaN, so clamp to 0. */
 function roundDelay(ns) {
@@ -288,6 +308,20 @@ function collectSessions(table) {
       num(totals.cacheReadTokens) +
       num(totals.cacheWriteTokens)
 
+    // `contextActivity.days` 只记本会话自己产生的消耗：fork/分支会话从父会话继承来的
+    // 那部分事件（`time < createdAt`）永远不进 `days`，于是总量比 `tokenUsage.totals`
+    // 少一大截（实测差 3.7 亿）。差额补到该会话 `days` 里用量最大的那天：这样总量对齐
+    // `totals`，又不会凭空造出一个畸高的假峰。cost 不动，它是按天真实计价的。
+    const daySum = dayEntries.reduce((sum, entry) => sum + num(entry.day.tokens), 0)
+    const inherited = totalTokens - daySum
+    if (inherited > 0 && dayEntries.length > 0) {
+      let peak = dayEntries[0]
+      for (const entry of dayEntries) if (num(entry.day.tokens) > num(peak.day.tokens)) peak = entry
+      peak.day = { ...peak.day, tokens: num(peak.day.tokens) + inherited }
+    } else if (inherited > 0) {
+      dayEntries.push({ date: localDate(num(identity?.createdAt) || Date.now()), day: { tokens: inherited } })
+    }
+
     sessions.push({
       id,
       title: typeof title === 'string' && title !== '' ? title : undefined,
@@ -323,6 +357,12 @@ function collectSessions(table) {
     })
   }
   return sessions
+}
+
+/** 时间戳（毫秒）归到本地日历日，与投影缓存 `days` 的键同口径。 */
+function localDate(ms) {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 /* ------------------------------------------------------------------ pricing */
@@ -398,23 +438,162 @@ export function apply(ctx, config) {
     })
     .catch((error) => ctx.logger?.warn?.(`${NS}: budget load failed (${String(error)})`))
 
+  /**
+   * 所有会话：官方主域来自运行时，归档类插件自己那份投影缓存域来自磁盘。
+   *
+   * 归档类插件会把旧会话从主域搬走，但历史每日 token 留在自己打开的
+   * `session_projcache_<name>` 域里（实测 `session_projcache_archive_manager_v2`，
+   * 装着 2026-10-21/22 共 50.8M tokens）。只读主域会让「近 30 天」和「全部」
+   * 两档数字一样且偏小。
+   *
+   * 那个域不保证在运行时被打开，所以走磁盘：`~/.dsh/storages/<domain>/sessions/*.json`
+   * 与主域同格式（per-record，每文件 `{version, record:{sessionId, identity, rows}}`）。
+   */
+  const STORAGES_DIR = join(homedir(), '.dsh', 'storages')
+  const ARCHIVE_SCAN_TTL_MS = 60_000
+  let archiveCache = { at: 0, value: [] }
+
+  async function loadArchiveSessions() {
+    const now = Date.now()
+    if (now - archiveCache.at < ARCHIVE_SCAN_TTL_MS) return archiveCache.value
+    const sessions = []
+    let names = []
+    try {
+      names = await readdir(STORAGES_DIR)
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-usage-stats: storages scan failed (${String(error)})`)
+      archiveCache = { at: now, value: sessions }
+      return sessions
+    }
+    for (const name of names) {
+      // 主域由运行时提供（内存里最新），磁盘这份只是它的持久化副本。
+      if (name === 'session_projcache' || !name.startsWith('session_projcache')) continue
+      const dir = join(STORAGES_DIR, name, 'sessions')
+      let files = []
+      try {
+        files = await readdir(dir)
+      } catch {
+        continue
+      }
+      const records = new Map()
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue
+        try {
+          const raw = JSON.parse(await readFile(join(dir, file), 'utf8'))
+          const record = plain(raw?.record)
+          if (!record) continue
+          records.set(file.slice(0, -5), record)
+        } catch {
+          // 单个坏文件不该让整轮统计失败。
+        }
+      }
+      if (records.size === 0) continue
+      try {
+        sessions.push(...collectSessions(records))
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-usage-stats: archive domain '${name}' failed (${String(error)})`)
+      }
+    }
+    archiveCache = { at: now, value: sessions }
+    return sessions
+  }
+
+  /**
+   * 已删除会话的用量补偿。
+   *
+   * DSH 删会话时会把主域的 `contextActivity.days` 和 `tokenUsage.totals` 一起抹掉，
+   * 那部分历史用量就从面板里永久消失 —— 用户看到的总量会无故变小。删除前实测到的
+   * 每日数字记在 `~/.dsh/storages/dsh-usage-stats/deleted-sessions.json`，这里把它
+   * 还原成一条虚拟会话，走正常聚合流程。
+   */
+  const DELETED_LEDGER = join(homedir(), '.dsh', 'storages', 'dsh-usage-stats', 'deleted-sessions.json')
+  let deletedCache = { at: 0, value: [] }
+
+  async function loadDeletedSessions() {
+    const now = Date.now()
+    if (now - deletedCache.at < ARCHIVE_SCAN_TTL_MS) return deletedCache.value
+    const sessions = []
+    try {
+      const raw = JSON.parse(await readFile(DELETED_LEDGER, 'utf8'))
+      for (const entry of Array.isArray(raw?.sessions) ? raw.sessions : []) {
+        const days = []
+        for (const row of Array.isArray(entry?.days) ? entry.days : []) {
+          if (typeof row?.date !== 'string' || !(num(row.tokens) > 0)) continue
+          days.push({ date: row.date, day: { tokens: num(row.tokens), cost: plain(row.cost) ?? {} } })
+        }
+        if (days.length === 0) continue
+        const totalTokens = days.reduce((sum, row) => sum + num(row.day.tokens), 0)
+        sessions.push({
+          id: String(entry.id ?? `__deleted__:${days[0].date}`),
+          title: typeof entry.title === 'string' ? entry.title : undefined,
+          recovered: true,
+          createdAt: Date.parse(`${days[0].date}T00:00:00Z`),
+          totals: { uncached: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          totalTokens,
+          stats: { turns: 0, steps: 0, llmMs: 0, toolMs: 0, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0 },
+          perf: { wallMs: 0, genMs: 0, toolCalls: 0, toolBusyMs: 0, commandRuns: 0, commandFailed: 0 },
+          days,
+        })
+      }
+    } catch {
+      // 账本不存在或损坏时静默跳过：补偿是附加项，不该影响正常统计。
+    }
+    deletedCache = { at: now, value: sessions }
+    return sessions
+  }
+
+  /**
+   * 运行时可见的 `session_projcache*` 域。域名不可枚举时（`DomainFacility.domains`
+   * 是开放域名 Map，`get(name)` 只接受已知名字）退回主域。
+   */
+  function projcacheTables() {
+    const facility = ctx.get('storageDomain')
+    const tables = []
+    try {
+      const domains = facility?.domains
+      if (domains && typeof domains.forEach === 'function') {
+        for (const [name, domain] of domains) {
+          const table = typeof name === 'string' && name.startsWith('session_projcache') ? domain?.table?.('sessions') : undefined
+          if (table && typeof table.entries === 'function') tables.push(table)
+        }
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-usage-stats: domain scan failed (${String(error)})`)
+    }
+    if (tables.length === 0) {
+      const table = facility?.get?.('session_projcache')?.table?.('sessions')
+      if (table && typeof table.entries === 'function') tables.push(table)
+    }
+    return tables
+  }
+
   async function getSessions() {
     const now = Date.now()
     if (sessionsCache.value && now - sessionsCache.at < CACHE_TTL_MS) return sessionsCache.value
-    const domain = ctx.get('storageDomain')
-    const proj = domain?.get?.('session_projcache')
-    const table = proj?.table?.('sessions')
-    if (!table || typeof table.entries !== 'function') {
-      sessionsCache = { at: now, value: [] }
-      return []
+    const byId = new Map()
+    // 跨来源同 id 视为同一会话，保留 token 更多的那份（归档快照可能更旧）。
+    const keep = (session) => {
+      const prev = byId.get(session.id)
+      if (!prev || num(session.totalTokens) > num(prev.totalTokens)) byId.set(session.id, session)
     }
-    let sessions = []
+    for (const table of projcacheTables()) {
+      try {
+        for (const session of collectSessions(table)) keep(session)
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-usage-stats: session collection failed (${String(error)})`)
+      }
+    }
     try {
-      sessions = collectSessions(table)
+      for (const session of await loadArchiveSessions()) keep(session)
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-usage-stats: session collection failed (${String(error)})`)
-      sessions = []
+      ctx.logger?.warn?.(`dsh-usage-stats: archive collection failed (${String(error)})`)
     }
+    try {
+      for (const session of await loadDeletedSessions()) keep(session)
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-usage-stats: deleted ledger failed (${String(error)})`)
+    }
+    const sessions = [...byId.values()]
     sessionsCache = { at: now, value: sessions }
     return sessions
   }
@@ -597,7 +776,8 @@ export function apply(ctx, config) {
         }
         byDay.set(date, bucket)
       }
-      if (sessionTokens > 0) sessionCount++
+      // 恢复出来的虚拟会话不是真实会话，不计入会话数
+      if (sessionTokens > 0 && !session.recovered) sessionCount++
       if (sessionInRange) {
         // turns/wallMs come from the day buckets so they match the selected range;
         // ttft/decode are lifetime rates (per-day timings are not recorded).
@@ -757,6 +937,8 @@ export function apply(ctx, config) {
         entry.days.push(dayRow)
       }
       if (!hasRange) continue
+      // 恢复出来的补差不是真实会话，不占列表行
+      if (session.recovered) continue
       rows.push(entry)
     }
 
