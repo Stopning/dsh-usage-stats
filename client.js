@@ -36,10 +36,10 @@ window.__ModuleLoader__.load({
 
     const zh = {
       title: '会话与用量',
-      range24h: '近 24 小时',
-      range7d: '近 7 天',
-      range14d: '近 14 天',
-      range30d: '近 30 天',
+      range24h: '24 小时',
+      range7d: '7 天',
+      range14d: '14 天',
+      range30d: '30 天',
       rangeAll: '全部',
       cny: '人民币',
       usd: '美元',
@@ -272,7 +272,7 @@ window.__ModuleLoader__.load({
 .ust-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .ust-title { font-size: 20px; font-weight: 600; letter-spacing: .2px; }
 .ust-head-right { margin-left: auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.ust-caps { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
+.ust-caps { display: inline-flex; flex-wrap: wrap; max-width: 100%; min-width: 0; gap: 2px; padding: 2px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
 .ust-caps button { appearance: none; background: transparent; border: none; border-radius: 6px; color: var(--dsw-alias-label-secondary); padding: 5px 11px; cursor: pointer; font-size: 12px; white-space: nowrap; }
 .ust-caps button[data-active='true'] { background: var(--dsw-alias-bg-overlay); color: var(--dsw-alias-label-primary); font-weight: 500; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
 .ust-button { appearance: none; background: transparent; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; color: var(--dsw-alias-label-secondary); padding: 4px 10px; cursor: pointer; font-size: 12px; }
